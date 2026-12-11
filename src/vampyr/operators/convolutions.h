@@ -2,13 +2,18 @@
 
 #include <pybind11/complex.h>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 
 #include <string>
+#include <tuple>
+#include <vector>
 
 #include <MRCPP/operators/CartesianConvolution.h>
 #include <MRCPP/operators/HelmholtzOperator.h>
 #include <MRCPP/operators/IdentityConvolution.h>
 #include <MRCPP/operators/PoissonOperator.h>
+#include <MRCPP/operators/SeparableConvolution.h>
+#include <MRCPP/operators/SeparableKernels.h>
 #include <MRCPP/operators/TimeEvolutionOperator.h>
 #include <MRCPP/operators/HeatOperator.h>
 #include <MRCPP/treebuilders/apply.h>
@@ -43,6 +48,113 @@ void check_time_evolution_args(const mrcpp::MultiResolutionAnalysis<D> &mra,
     if (finest_scale != mrcpp::TimeEvolutionOperator<D>::Adaptive && finest_scale < mra.getRootScale()) {
         throw py::value_error("finest_scale " + std::to_string(finest_scale) + " is coarser than the root scale " +
                               std::to_string(mra.getRootScale()) + ".");
+    }
+}
+
+// Python form of a separable kernel: a list of (coef, [F_0, ..., F_{D-1}]) with
+// each factor F_d a vampyr1d.GaussExp
+template <int D> using PySeparableKernel = std::vector<std::tuple<double, std::vector<mrcpp::GaussExp<1>>>>;
+
+template <int D> mrcpp::SeparableKernel<D> to_separable_kernel(const PySeparableKernel<D> &terms) {
+    namespace py = pybind11;
+    if (terms.empty()) throw py::value_error("The separable kernel has no terms.");
+    mrcpp::SeparableKernel<D> out;
+    for (const auto &t : terms) {
+        const auto &factors = std::get<1>(t);
+        if (factors.size() != D) {
+            throw py::value_error("Each separable term needs " + std::to_string(D) + " factors, got " +
+                                  std::to_string(factors.size()) + ".");
+        }
+        if (std::get<0>(t) == 0.0) throw py::value_error("A separable term has a zero coefficient.");
+        mrcpp::SeparableTerm<D> term;
+        term.coef = std::get<0>(t);
+        for (int d = 0; d < D; d++) {
+            if (factors[d].size() == 0) throw py::value_error("A separable factor is an empty GaussExp.");
+            term.factors[d] = factors[d];
+        }
+        out.push_back(term);
+    }
+    return out;
+}
+
+template <int D> PySeparableKernel<D> from_separable_kernel(const mrcpp::SeparableKernel<D> &kernel) {
+    PySeparableKernel<D> out;
+    for (const auto &t : kernel) out.emplace_back(t.coef, std::vector<mrcpp::GaussExp<1>>(t.factors.begin(), t.factors.end()));
+    return out;
+}
+
+template <int D> void separable_convolution(pybind11::module &m) {
+    namespace py = pybind11;
+    using namespace mrcpp;
+    using namespace pybind11::literals;
+
+    py::class_<SeparableConvolution<D>, ConvolutionOperator<D>>(m,
+                                                                "SeparableConvolution",
+                                                                R"mydelimiter(
+        Convolution with a sum of separable terms, K(r) = sum_t coef_t prod_d F_{t,d}(r_d),
+        with a different 1D factor F_{t,d} (a vampyr1d.GaussExp) in each direction.
+        The kernel is a list of (coef, [F_0, ..., F_{D-1}]). No 4 pi or other rescaling
+        is applied: the operator is exactly the convolution with K.
+        )mydelimiter")
+        .def(py::init([](const MultiResolutionAnalysis<D> &mra, const PySeparableKernel<D> &kernel, double prec) {
+                 return std::make_unique<SeparableConvolution<D>>(mra, to_separable_kernel<D>(kernel), prec);
+             }),
+             "mra"_a,
+             "kernel"_a,
+             "prec"_a)
+        .def(py::init([](const MultiResolutionAnalysis<D> &mra,
+                         const PySeparableKernel<D> &kernel,
+                         double prec,
+                         int root,
+                         int reach) {
+                 return std::make_unique<SeparableConvolution<D>>(mra, to_separable_kernel<D>(kernel), prec, root, reach);
+             }),
+             "mra"_a,
+             "kernel"_a,
+             "prec"_a,
+             "root"_a,
+             "reach"_a)
+        .def(
+            "__call__",
+            [](SeparableConvolution<D> &O, FunctionTree<D, double> *inp) {
+                auto out = std::make_unique<FunctionTree<D, double>>(inp->getMRA());
+                apply<D, double>(O.getBuildPrec(), *out, O, *inp);
+                return out;
+            },
+            "inp"_a)
+        .def(
+            "__call__",
+            [](SeparableConvolution<D> &O, FunctionTree<D, ComplexDouble> *inp) {
+                auto out = std::make_unique<FunctionTree<D, ComplexDouble>>(inp->getMRA());
+                apply<D, ComplexDouble>(O.getBuildPrec(), *out, O, *inp);
+                return out;
+            },
+            "inp"_a);
+
+    if constexpr (D == 1) {
+        m.def("slater1d_gauss_exp",
+              &slater1d_gauss_exp,
+              "mu"_a,
+              "prec"_a,
+              "h"_a = 0.2,
+              "e^{-mu|x|}/mu as a positive Gaussian sum (trapezoid rule in ln tau, range from prec).");
+        m.def("heat_kernel_1d", &heat_kernel_1d, "t"_a, "g_t(y) = (2 pi t)^{-1/2} e^{-y^2/(2t)}, the kernel of e^{t Delta/2}.");
+    }
+    if constexpr (D == 2) {
+        m.def(
+            "heat_identity_2term",
+            [](double t) { return from_separable_kernel<2>(heat_identity_2term(t)); },
+            "t"_a,
+            "Two-term identity 2 g_t(y) g_t(z) - g_2t(y) g_2t(z), i.e. 2 e^{t Delta/2} - e^{t Delta}, as a separable kernel.");
+    }
+    if constexpr (D == 3) {
+        m.def(
+            "landau_level_kernel",
+            [](double mu, double t, double prec) { return from_separable_kernel<3>(landau_level_kernel(mu, t, prec)); },
+            "mu"_a,
+            "t"_a,
+            "prec"_a,
+            "One Landau level with B along x: slater1d_gauss_exp(mu, prec)(x) times the two-term identity in (y, z).");
     }
 }
 
@@ -109,6 +221,7 @@ template <int D> void convolutions(pybind11::module &m) {
             },
             "inp"_a);
 
+    separable_convolution<D>(m);
     if constexpr (D == 3) cartesian_convolution(m);
     if constexpr (D == 3) helmholtz_operator(m);
     if constexpr (D == 3) poisson_operator(m);
