@@ -135,6 +135,9 @@ def test_landau_level_kernel_exact():
     assert factors[0].size() == vp1.slater1d_gauss_exp(mu=mu, prec=prec).size()
     S = vp.SeparableConvolution(mra, kernel, prec)
     assert S.identity_depth() == -1
+    assert (
+        S.identity_depth(0) == 12
+    )  # default rule: depth of the Slater factor at prec 1e-5
     g_tree = S(f_tree)
     assert g_tree.norm() == pytest.approx(CPP_EXACT_NORM, rel=1.0e-12)
     assert g_tree.integrate() == pytest.approx(CPP_EXACT_INT, rel=1.0e-12)
@@ -174,6 +177,22 @@ def test_identity_in_x():
     assert g_tree.integrate() == pytest.approx(
         -0.5 * np.pi / np.sqrt(by * bz), rel=1.0e-4
     )
+
+
+def test_identity_depth_too_small_raises():
+    b = 300.0
+
+    def narrow(r):
+        x, y, z = r[0] - r0[0], r[1] - r0[1], r[2] - r0[2]
+        return np.sqrt(a / np.pi) * b / np.pi * np.exp(-a * x * x - b * (y * y + z * z))
+
+    f_narrow = vp.ScalingProjector(mra, prec)(narrow)
+    X = vp1.slater1d_gauss_exp(mu=1.5, prec=prec)
+    S = vp.SeparableConvolution(mra, [(1.0, [X, None, None])], prec, identity_depth=2)
+    with pytest.raises(RuntimeError, match="identity_depth"):
+        S(f_narrow)
+    S_ok = vp.SeparableConvolution(mra, [(1.0, [X, None, None])], prec)
+    assert S_ok(f_narrow).norm() > 0.0
 
 
 def test_invalid_kernels():

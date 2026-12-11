@@ -141,7 +141,13 @@ template <int D> void separable_convolution(pybind11::module &m) {
              "root"_a,
              "reach"_a,
              "identity_depth"_a = -1)
-        .def("identity_depth", &SeparableConvolution<D>::getIdentityDepth)
+        .def(
+            "identity_depth",
+            [](const SeparableConvolution<D> &O, int term) {
+                return (term < 0) ? O.getIdentityDepth() : O.MWOperator<D>::getIdentityDepth(term);
+            },
+            "term"_a = -1,
+            "identity_depth as given to the constructor; with term >= 0, the depth used by that term (-1: none).")
         .def(
             "__call__",
             [](SeparableConvolution<D> &O, FunctionTree<D, double> *inp) {
