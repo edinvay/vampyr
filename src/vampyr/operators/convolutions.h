@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include <pybind11/complex.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -52,8 +54,9 @@ void check_time_evolution_args(const mrcpp::MultiResolutionAnalysis<D> &mra,
 }
 
 // Python form of a separable kernel: a list of (coef, [F_0, ..., F_{D-1}]) with
-// each factor F_d a vampyr1d.GaussExp
-template <int D> using PySeparableKernel = std::vector<std::tuple<double, std::vector<mrcpp::GaussExp<1>>>>;
+// each factor F_d a vampyr1d.GaussExp, or None for the exact identity in direction d
+template <int D>
+using PySeparableKernel = std::vector<std::tuple<double, std::vector<std::optional<mrcpp::GaussExp<1>>>>>;
 
 template <int D> mrcpp::SeparableKernel<D> to_separable_kernel(const PySeparableKernel<D> &terms) {
     namespace py = pybind11;
@@ -68,10 +71,17 @@ template <int D> mrcpp::SeparableKernel<D> to_separable_kernel(const PySeparable
         if (std::get<0>(t) == 0.0) throw py::value_error("A separable term has a zero coefficient.");
         mrcpp::SeparableTerm<D> term;
         term.coef = std::get<0>(t);
+        int n_identity = 0;
         for (int d = 0; d < D; d++) {
-            if (factors[d].size() == 0) throw py::value_error("A separable factor is an empty GaussExp.");
-            term.factors[d] = factors[d];
+            if (not factors[d].has_value()) {
+                term.identity[d] = true;
+                n_identity++;
+                continue;
+            }
+            if (factors[d]->size() == 0) throw py::value_error("A separable factor is an empty GaussExp.");
+            term.factors[d] = *factors[d];
         }
+        if (n_identity == D) throw py::value_error("A separable term has no factor other than None (identity).");
         out.push_back(term);
     }
     return out;
@@ -79,7 +89,12 @@ template <int D> mrcpp::SeparableKernel<D> to_separable_kernel(const PySeparable
 
 template <int D> PySeparableKernel<D> from_separable_kernel(const mrcpp::SeparableKernel<D> &kernel) {
     PySeparableKernel<D> out;
-    for (const auto &t : kernel) out.emplace_back(t.coef, std::vector<mrcpp::GaussExp<1>>(t.factors.begin(), t.factors.end()));
+    for (const auto &t : kernel) {
+        std::vector<std::optional<mrcpp::GaussExp<1>>> factors(D);
+        for (int d = 0; d < D; d++)
+            if (not t.identity[d]) factors[d] = t.factors[d];
+        out.emplace_back(t.coef, factors);
+    }
     return out;
 }
 
@@ -95,25 +110,38 @@ template <int D> void separable_convolution(pybind11::module &m) {
         with a different 1D factor F_{t,d} (a vampyr1d.GaussExp) in each direction.
         The kernel is a list of (coef, [F_0, ..., F_{D-1}]). No 4 pi or other rescaling
         is applied: the operator is exactly the convolution with K.
+        A factor None is the exact identity in that direction (e.g. [X, None, None]
+        for X (x) I (x) I). The other factors of such a term then get T blocks down to
+        identity_depth scales below the root (default -1: the depth of the deepest
+        other factor); it must cover the depth of the input in the identity
+        directions, or its finer structure there is lost.
         )mydelimiter")
-        .def(py::init([](const MultiResolutionAnalysis<D> &mra, const PySeparableKernel<D> &kernel, double prec) {
-                 return std::make_unique<SeparableConvolution<D>>(mra, to_separable_kernel<D>(kernel), prec);
+        .def(py::init([](const MultiResolutionAnalysis<D> &mra,
+                         const PySeparableKernel<D> &kernel,
+                         double prec,
+                         int identity_depth) {
+                 return std::make_unique<SeparableConvolution<D>>(mra, to_separable_kernel<D>(kernel), prec, identity_depth);
              }),
              "mra"_a,
              "kernel"_a,
-             "prec"_a)
+             "prec"_a,
+             "identity_depth"_a = -1)
         .def(py::init([](const MultiResolutionAnalysis<D> &mra,
                          const PySeparableKernel<D> &kernel,
                          double prec,
                          int root,
-                         int reach) {
-                 return std::make_unique<SeparableConvolution<D>>(mra, to_separable_kernel<D>(kernel), prec, root, reach);
+                         int reach,
+                         int identity_depth) {
+                 return std::make_unique<SeparableConvolution<D>>(
+                     mra, to_separable_kernel<D>(kernel), prec, root, reach, identity_depth);
              }),
              "mra"_a,
              "kernel"_a,
              "prec"_a,
              "root"_a,
-             "reach"_a)
+             "reach"_a,
+             "identity_depth"_a = -1)
+        .def("identity_depth", &SeparableConvolution<D>::getIdentityDepth)
         .def(
             "__call__",
             [](SeparableConvolution<D> &O, FunctionTree<D, double> *inp) {
@@ -155,6 +183,12 @@ template <int D> void separable_convolution(pybind11::module &m) {
             "t"_a,
             "prec"_a,
             "One Landau level with B along x: slater1d_gauss_exp(mu, prec)(x) times the two-term identity in (y, z).");
+        m.def(
+            "landau_level_kernel_exact",
+            [](double mu, double prec) { return from_separable_kernel<3>(landau_level_kernel_exact(mu, prec)); },
+            "mu"_a,
+            "prec"_a,
+            "One Landau level with B along x, exact: [(1, [slater1d_gauss_exp(mu, prec), None, None])].");
     }
 }
 

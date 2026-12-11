@@ -24,6 +24,10 @@ CPP_LANDAU_NORM = 2.715295606036061e-01  # mu = 1.5, t = 1e-2
 CPP_LANDAU_INT = 8.888783114517254e-01
 CPP_ANISO_NORM = 3.862043626010778e-01
 CPP_ANISO_INT = -9.585268840175988e-02
+CPP_EXACT_NORM = 2.717341358329151e-01  # mu = 1.5, identity in y, z
+CPP_EXACT_INT = 8.888783226888222e-01
+CPP_IDX_NORM = 2.570125580374437e-01  # -0.5 * I (x) e^{-y^2} (x) e^{-3 z^2}
+CPP_IDX_INT = -9.068996842022986e-01
 
 
 def gauss_exp(beta, alpha=1.0):
@@ -121,6 +125,57 @@ def test_root_reach_constructor_and_apply():
     assert g_call.norm() == pytest.approx(CPP_LANDAU_NORM, rel=1.0e-12)
 
 
+def test_landau_level_kernel_exact():
+    mu = 1.5
+    kernel = vp.landau_level_kernel_exact(mu=mu, prec=prec)
+    assert len(kernel) == 1
+    c, factors = kernel[0]
+    assert c == 1.0
+    assert factors[1] is None and factors[2] is None
+    assert factors[0].size() == vp1.slater1d_gauss_exp(mu=mu, prec=prec).size()
+    S = vp.SeparableConvolution(mra, kernel, prec)
+    assert S.identity_depth() == -1
+    g_tree = S(f_tree)
+    assert g_tree.norm() == pytest.approx(CPP_EXACT_NORM, rel=1.0e-12)
+    assert g_tree.integrate() == pytest.approx(CPP_EXACT_INT, rel=1.0e-12)
+
+    # same kernel written by hand: None is the identity
+    X = vp1.slater1d_gauss_exp(mu=mu, prec=prec)
+    S2 = vp.SeparableConvolution(mra, [(1.0, [X, None, None])], prec, identity_depth=-1)
+    assert S2(f_tree).norm() == pytest.approx(CPP_EXACT_NORM, rel=1.0e-12)
+
+    # X (x) I (x) I on G_a(x) G_a(y) G_a(z): slater_gauss(x) G_a(y) G_a(z)
+    def ref(r):
+        x, y, z = r[0] - r0[0], r[1] - r0[1], r[2] - r0[2]
+        return slater_gauss(mu, x) * (a / np.pi) * np.exp(-a * (y * y + z * z))
+
+    for r in [r0, [1.0, 0.1, 0.0], [-2.0, 0.0, -0.2]]:
+        assert g_tree(r) == pytest.approx(ref(r), rel=1.0e-4, abs=1.0e-6)
+
+    # the two-term form tends to it as t -> 0: rel. diff = sqrt(sum_j C(4,j)(-1)^j/(1+j t a))
+    for t in [1.0e-2, 3.0e-3]:
+        g_t = vp.SeparableConvolution(
+            mra, vp.landau_level_kernel(mu=mu, t=t, prec=prec), prec
+        )(f_tree)
+        diff = (g_t - g_tree).norm() / g_tree.norm()
+        expected = np.sqrt(
+            sum(cb / (1 + j * t * a) for j, cb in enumerate([1, -4, 6, -4, 1]))
+        )
+        assert diff == pytest.approx(expected, rel=0.05)
+
+
+def test_identity_in_x():
+    by, bz = 1.0, 3.0
+    kernel = [(-0.5, [None, gauss_exp(by), gauss_exp(bz)])]
+    S = vp.SeparableConvolution(mra=mra, kernel=kernel, prec=prec)
+    g_tree = S(f_tree)
+    assert g_tree.norm() == pytest.approx(CPP_IDX_NORM, rel=1.0e-12)
+    assert g_tree.integrate() == pytest.approx(CPP_IDX_INT, rel=1.0e-12)
+    assert g_tree.integrate() == pytest.approx(
+        -0.5 * np.pi / np.sqrt(by * bz), rel=1.0e-4
+    )
+
+
 def test_invalid_kernels():
     g = gauss_exp(1.0)
     with pytest.raises(ValueError):
@@ -131,3 +186,5 @@ def test_invalid_kernels():
         vp.SeparableConvolution(mra, [(0.0, [g, g, g])], prec)
     with pytest.raises(ValueError):
         vp.SeparableConvolution(mra, [(1.0, [g, vp1.GaussExp(), g])], prec)
+    with pytest.raises(ValueError):
+        vp.SeparableConvolution(mra, [(1.0, [None, None, None])], prec)
