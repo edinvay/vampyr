@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <optional>
 
 #include <pybind11/complex.h>
@@ -19,6 +20,7 @@
 #include <MRCPP/operators/TimeEvolutionOperator.h>
 #include <MRCPP/operators/HeatOperator.h>
 #include <MRCPP/treebuilders/apply.h>
+#include <MRCPP/utils/omp_utils.h>
 
 #include "trees/complex_utils.h"
 
@@ -53,14 +55,43 @@ void check_time_evolution_args(const mrcpp::MultiResolutionAnalysis<D> &mra,
     }
 }
 
-// Python form of a separable kernel: a list of (coef, [F_0, ..., F_{D-1}]) with
-// each factor F_d a vampyr1d.GaussExp, or None for the exact identity in direction d
-template <int D>
-using PySeparableKernel = std::vector<std::tuple<double, std::vector<std::optional<mrcpp::GaussExp<1>>>>>;
+// A general 1D kernel factor: a function of x and a width hint (0: none). python: it calls back
+// into Python, so the operator is built with one thread.
+struct PyKernel1D {
+    std::function<double(double)> f;
+    double width{0.0};
+    bool python{false};
+};
 
-template <int D> mrcpp::SeparableKernel<D> to_separable_kernel(const PySeparableKernel<D> &terms) {
+// Python form of a separable kernel: a list of (coef, [F_0, ..., F_{D-1}]) with each factor F_d
+// a vampyr1d.GaussExp, a vampyr1d.Kernel1D, a vampyr1d.FunctionTree (the kernel as a tree), a
+// Python callable f(x), a tuple (callable or tree, width), or None for the exact identity in
+// direction d
+template <int D> using PySeparableKernel = std::vector<std::tuple<double, std::vector<pybind11::object>>>;
+
+inline PyKernel1D to_kernel1d(const pybind11::object &o, double width) {
+    namespace py = pybind11;
+    if (py::isinstance<PyKernel1D>(o)) {
+        PyKernel1D k = o.cast<PyKernel1D>();
+        if (width > 0.0) k.width = width;
+        return k;
+    }
+    if (py::isinstance<mrcpp::FunctionTree<1, double>>(o)) {
+        auto *tree = o.cast<mrcpp::FunctionTree<1, double> *>();
+        return PyKernel1D{mrcpp::kernel_from_tree(*tree), width, false};
+    }
+    if (py::isinstance<py::function>(o)) {
+        py::function f = o.cast<py::function>();
+        return PyKernel1D{[f](double x) { return f(x).cast<double>(); }, width, true};
+    }
+    throw py::type_error("A separable factor must be a GaussExp, Kernel1D, 1D FunctionTree, callable, (callable or tree, width) or None.");
+}
+
+/// to_separable_kernel; python is set if a factor calls back into Python
+template <int D> mrcpp::SeparableKernel<D> to_separable_kernel(const PySeparableKernel<D> &terms, bool *python = nullptr) {
     namespace py = pybind11;
     if (terms.empty()) throw py::value_error("The separable kernel has no terms.");
+    if (python != nullptr) *python = false;
     mrcpp::SeparableKernel<D> out;
     for (const auto &t : terms) {
         const auto &factors = std::get<1>(t);
@@ -73,13 +104,29 @@ template <int D> mrcpp::SeparableKernel<D> to_separable_kernel(const PySeparable
         term.coef = std::get<0>(t);
         int n_identity = 0;
         for (int d = 0; d < D; d++) {
-            if (not factors[d].has_value()) {
+            const py::object &f = factors[d];
+            if (f.is_none()) {
                 term.identity[d] = true;
                 n_identity++;
                 continue;
             }
-            if (factors[d]->size() == 0) throw py::value_error("A separable factor is an empty GaussExp.");
-            term.factors[d] = *factors[d];
+            if (py::isinstance<mrcpp::GaussExp<1>>(f)) {
+                auto g = f.cast<mrcpp::GaussExp<1>>();
+                if (g.size() == 0) throw py::value_error("A separable factor is an empty GaussExp.");
+                term.factors[d] = g;
+                continue;
+            }
+            PyKernel1D k;
+            if (py::isinstance<py::tuple>(f)) {
+                auto tup = f.cast<py::tuple>();
+                if (tup.size() != 2) throw py::value_error("A (kernel, width) factor needs two entries.");
+                k = to_kernel1d(tup[0], tup[1].cast<double>());
+            } else {
+                k = to_kernel1d(f, 0.0);
+            }
+            term.funcs[d] = k.f;
+            term.widths[d] = k.width;
+            if (k.python and python != nullptr) *python = true;
         }
         if (n_identity == D) throw py::value_error("A separable term has no factor other than None (identity).");
         out.push_back(term);
@@ -88,13 +135,34 @@ template <int D> mrcpp::SeparableKernel<D> to_separable_kernel(const PySeparable
 }
 
 template <int D> PySeparableKernel<D> from_separable_kernel(const mrcpp::SeparableKernel<D> &kernel) {
+    namespace py = pybind11;
     PySeparableKernel<D> out;
     for (const auto &t : kernel) {
-        std::vector<std::optional<mrcpp::GaussExp<1>>> factors(D);
-        for (int d = 0; d < D; d++)
-            if (not t.identity[d]) factors[d] = t.factors[d];
+        std::vector<py::object> factors(D);
+        for (int d = 0; d < D; d++) {
+            if (t.identity[d]) factors[d] = py::none();
+            else if (t.funcs[d]) factors[d] = py::cast(PyKernel1D{t.funcs[d], t.widths[d], false});
+            else factors[d] = py::cast(t.factors[d]);
+        }
         out.emplace_back(t.coef, factors);
     }
+    return out;
+}
+
+/// Build with one thread if the kernel calls back into Python
+template <int D, typename... Args> std::unique_ptr<mrcpp::SeparableConvolution<D>> make_separable(const mrcpp::MultiResolutionAnalysis<D> &mra, const PySeparableKernel<D> &kernel, Args... args) {
+    bool python = false;
+    auto k = to_separable_kernel<D>(kernel, &python);
+    int old_threads = mrcpp_get_num_threads();
+    if (python) mrcpp::set_max_threads(1);
+    std::unique_ptr<mrcpp::SeparableConvolution<D>> out;
+    try {
+        out = std::make_unique<mrcpp::SeparableConvolution<D>>(mra, k, args...);
+    } catch (...) {
+        if (python) mrcpp::set_max_threads(old_threads);
+        throw;
+    }
+    if (python) mrcpp::set_max_threads(old_threads);
     return out;
 }
 
@@ -120,7 +188,7 @@ template <int D> void separable_convolution(pybind11::module &m) {
                          const PySeparableKernel<D> &kernel,
                          double prec,
                          int identity_depth) {
-                 return std::make_unique<SeparableConvolution<D>>(mra, to_separable_kernel<D>(kernel), prec, identity_depth);
+                 return make_separable<D>(mra, kernel, prec, identity_depth);
              }),
              "mra"_a,
              "kernel"_a,
@@ -132,8 +200,7 @@ template <int D> void separable_convolution(pybind11::module &m) {
                          int root,
                          int reach,
                          int identity_depth) {
-                 return std::make_unique<SeparableConvolution<D>>(
-                     mra, to_separable_kernel<D>(kernel), prec, root, reach, identity_depth);
+                 return make_separable<D>(mra, kernel, prec, root, reach, identity_depth);
              }),
              "mra"_a,
              "kernel"_a,
@@ -166,6 +233,24 @@ template <int D> void separable_convolution(pybind11::module &m) {
             "inp"_a);
 
     if constexpr (D == 1) {
+        py::class_<PyKernel1D>(m, "Kernel1D", "A general 1D kernel factor of SeparableConvolution: a function of x with a width hint.")
+            .def(py::init([](py::function f, double width) {
+                     return PyKernel1D{[f](double x) { return f(x).cast<double>(); }, width, true};
+                 }),
+                 "f"_a,
+                 "width"_a = 0.0)
+            .def("__call__", [](const PyKernel1D &k, double x) { return k.f(x); }, "x"_a)
+            .def_readonly("width", &PyKernel1D::width);
+        m.def(
+            "slater1d_function",
+            [](double mu) { return PyKernel1D{slater1d_function(mu), 1.0 / mu, false}; },
+            "mu"_a,
+            "e^{-mu|x|}/mu as a Kernel1D (C++, width 1/mu): projected directly, no Gaussian sum.");
+        m.def(
+            "slater1d_kernel",
+            [](double mu) { return from_separable_kernel<1>(slater1d_kernel(mu)); },
+            "mu"_a,
+            "R(mu) = (-1/2 d^2/dx^2 + mu^2/2)^{-1} as a one-term 1D kernel [(1, [slater1d_function(mu)])].");
         m.def("slater1d_gauss_exp",
               &slater1d_gauss_exp,
               "mu"_a,
@@ -189,6 +274,12 @@ template <int D> void separable_convolution(pybind11::module &m) {
             "t"_a,
             "prec"_a,
             "One Landau level with B along x: slater1d_gauss_exp(mu, prec)(x) times the two-term identity in (y, z).");
+        m.def(
+            "slater1d_kernel_3d",
+            [](double mu, int dir) { return from_separable_kernel<3>(slater1d_kernel_3d(mu, dir)); },
+            "mu"_a,
+            "dir"_a = 2,
+            "R(mu) in direction dir (kernel e^{-mu|x|}/mu projected directly), exact identity in the others.");
         m.def(
             "landau_level_kernel_exact",
             [](double mu, double prec) { return from_separable_kernel<3>(landau_level_kernel_exact(mu, prec)); },
